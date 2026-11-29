@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 
 import '../models/backup_manager.dart';
+import '../models/trash_retention.dart';
 import '../storage/article_database.dart';
 import 'content_page_frame.dart';
 
@@ -67,7 +68,12 @@ class _BackupPageState extends State<BackupPage> {
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('バックアップを復元しますか？'),
-          content: const Text('現在の記事とテンプレートはバックアップの内容で上書きされます。'),
+          content: SingleChildScrollView(
+            child: Text(
+              '現在の記事とテンプレートはバックアップの内容で上書きされます。'
+              '${widget.database.autoRemovesExpiredTrash ? '\n\nゴミ箱内の記事は、バックアップ復元時から30日間保持されます。対象の記事の削除日時は復元時の日時に更新されます。削除日時がない記事や、削除日時が未来の記事は、そのまま復元されます。' : ''}',
+            ),
+          ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context, false),
@@ -86,6 +92,21 @@ class _BackupPageState extends State<BackupPage> {
       await widget.database.restoreBackupData(backup);
       if (!mounted) return;
       Navigator.pop(context, true);
+    } on TrashClockChanged {
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text(TrashClockChanged.title),
+          content: const Text(TrashClockChanged.instructions),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('閉じる'),
+            ),
+          ],
+        ),
+      );
     } on FormatException {
       _notify('対応するJSONバックアップを選んでください。');
     } catch (_) {

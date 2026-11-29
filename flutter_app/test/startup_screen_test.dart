@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_app/main.dart';
 import 'package:flutter_app/models/article_draft.dart';
+import 'package:flutter_app/models/article_template.dart';
+import 'package:flutter_app/models/trash_retention.dart';
 import 'package:flutter_app/screens/startup_screen.dart';
 import 'package:flutter_app/storage/app_preferences.dart';
 import 'package:flutter_app/storage/appearance_preferences.dart';
@@ -19,12 +21,42 @@ class _StartupDatabase extends ArticleDatabase {
   _StartupDatabase() : super(NativeDatabase.memory());
 
   var draftLoad = Completer<List<ArticleDraft>>();
+  Completer<TrashCleanupResult>? pendingCleanup;
+  int cleanupCalls = 0;
+  int trashCleanupCalls = 0;
+  bool migrated = false;
 
   @override
-  Future<List<ArticleDraft>> listDrafts(DraftStatus status) => draftLoad.future;
+  Future<TrashCleanupResult> removeExpiredTrash({
+    DateTime? now,
+    bool refreshIfNewer = false,
+  }) {
+    if (refreshIfNewer) {
+      trashCleanupCalls++;
+    } else {
+      cleanupCalls++;
+    }
+    return pendingCleanup?.future ??
+        Future.value((
+          deletedCount: 0,
+          retention: TrashRetention(now ?? trashClock.now()),
+        ));
+  }
 
   @override
-  Future<bool> hasCompletedLegacyIosMigration() async => false;
+  Future<List<ArticleDraft>> listDrafts(DraftStatus status) =>
+      status == DraftStatus.active ? draftLoad.future : Future.value([]);
+
+  @override
+  Future<bool> hasCompletedLegacyIosMigration() async => migrated;
+
+  @override
+  Future<void> importLegacyIosData(
+    List<ArticleDraft> sourceDrafts,
+    List<ArticleTemplate> sourceTemplates,
+  ) async {
+    migrated = true;
+  }
 }
 
 void main() {
@@ -139,6 +171,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 1));
       expect(find.byType(StartupScreen), findsNothing);
       expect(find.text('記事を読み込めませんでした。'), findsOneWidget);
+      expect(database.cleanupCalls, 0);
 
       database.draftLoad = Completer<List<ArticleDraft>>();
       await tester.tap(find.text('再読み込み'));
@@ -148,6 +181,22 @@ void main() {
       database.draftLoad.complete([]);
       await tester.pump();
       expect(find.text('まだ記事がありません'), findsOneWidget);
+      expect(database.cleanupCalls, 1);
+
+      tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+      addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+      await tester.pumpAndSettle();
+      expect(database.cleanupCalls, 1);
+
+      await tester.tap(find.byTooltip('メニュー'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('ゴミ箱'));
+      await tester.pumpAndSettle();
+      expect(database.trashCleanupCalls, 1);
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(find.text('まだ記事がありません'), findsOneWidget);
+      expect(database.cleanupCalls, 1);
     },
   );
 
@@ -162,6 +211,58 @@ void main() {
     database.draftLoad.complete([]);
     await tester.pump();
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('starts cleanup after first display without waiting for it', (
+    tester,
+  ) async {
+    final database = _StartupDatabase()
+      ..pendingCleanup = Completer<TrashCleanupResult>();
+    addTearDown(database.close);
+    await tester.pumpWidget(MyApp(database: database));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(database.cleanupCalls, 0);
+    database.draftLoad.complete([]);
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('まだ記事がありません'), findsOneWidget);
+    expect(database.cleanupCalls, 1);
+
+    database.pendingCleanup!.completeError(StateError('cleanup failed'));
+    await tester.pump();
+    expect(find.text('まだ記事がありません'), findsOneWidget);
+    expect(database.cleanupCalls, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('iOS never requests cleanup after migration or on next start', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final database = _StartupDatabase();
+    addTearDown(database.close);
+    var reads = 0;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_migrationChannel, (call) async {
+      reads++;
+      return {'applicable': true, 'version': 1, 'drafts': [], 'templates': []};
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(_migrationChannel, null),
+    );
+
+    database.draftLoad.complete([]);
+    for (var launch = 0; launch < 2; launch++) {
+      await tester.pumpWidget(MyApp(database: database));
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+      expect(find.text('まだ記事がありません'), findsOneWidget);
+      expect(database.migrated, isTrue);
+      expect(reads, 1);
+      expect(database.cleanupCalls, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
   });
 
   for (final retry in [false, true]) {
@@ -202,12 +303,14 @@ void main() {
         addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
         await tester.pump();
         expect(attempts, 1);
+        expect(database.cleanupCalls, 0);
 
         migration.completeError(PlatformException(code: 'test_failure'));
         await tester.pump(const Duration(milliseconds: 500));
         expect(find.byType(StartupScreen), findsNothing);
         expect(find.text('再試行'), findsOneWidget);
         expect(find.text('現在のデータで開く'), findsOneWidget);
+        expect(database.cleanupCalls, 0);
 
         await tester.tap(find.text(retry ? '再試行' : '現在のデータで開く'));
         await tester.pump();
@@ -223,6 +326,7 @@ void main() {
         expect(find.byType(CircularProgressIndicator), findsNothing);
         database.draftLoad.complete([]);
         await tester.pump();
+        expect(database.cleanupCalls, 0);
         expect(find.byType(StartupScreen), findsNothing);
         expect(find.text('まだ記事がありません'), findsOneWidget);
       },

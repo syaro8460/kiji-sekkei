@@ -81,23 +81,6 @@ class ArticleDraft {
     return json;
   }
 
-  int? get remainingTrashDays {
-    if (status != DraftStatus.trashed || deletedAt == null) {
-      return null;
-    }
-
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final deletionDate = deletedAt!.add(const Duration(days: 30));
-    final expiryDay = DateTime(
-      deletionDate.year,
-      deletionDate.month,
-      deletionDate.day,
-    );
-
-    return expiryDay.difference(today).inDays;
-  }
-
   static DraftStatus _draftStatus(Object? value) {
     if (value == null) {
       return DraftStatus.active;

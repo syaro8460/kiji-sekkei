@@ -12,6 +12,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'export/markdown_exporter.dart';
 import 'models/article_draft.dart';
+import 'models/trash_retention.dart';
 import 'models/article_template.dart';
 import 'models/json_compat.dart';
 import 'screens/content_page_frame.dart';
@@ -239,6 +240,7 @@ class _ArticleList extends StatefulWidget {
 class _ArticleListState extends State<_ArticleList> {
   late Future<List<ArticleDraft>> _drafts = _loadDrafts();
   bool _loadingInitially = true;
+  bool _startupTrashRequested = false;
 
   final _search = TextEditingController();
   _DraftSortOrder _sortOrder = _DraftSortOrder.updatedNewest;
@@ -449,6 +451,16 @@ class _ArticleListState extends State<_ArticleList> {
   Future<void> _moveToTrash(ArticleDraft draft) async {
     try {
       await widget.database.moveToTrash(draft.id);
+    } on TrashClockChanged {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            '${TrashClockChanged.title}\n${TrashClockChanged.instructions}',
+          ),
+        ),
+      );
+      return;
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -739,6 +751,19 @@ class _ArticleListState extends State<_ArticleList> {
     }
   }
 
+  Future<void> _purgeTrashAfterStartup() async {
+    try {
+      await widget.database.removeExpiredTrash();
+    } on TrashClockChanged {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text(TrashClockChanged.notice)));
+    } catch (error) {
+      debugPrint('Startup trash cleanup failed: $error');
+    }
+  }
+
   @override
   Widget build(BuildContext context) => FutureBuilder<List<ArticleDraft>>(
     future: _drafts,
@@ -749,6 +774,14 @@ class _ArticleListState extends State<_ArticleList> {
         return const StartupScreen();
       }
       _loadingInitially = false;
+      if (!_startupTrashRequested &&
+          snapshot.hasData &&
+          widget.database.autoRemovesExpiredTrash) {
+        _startupTrashRequested = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_purgeTrashAfterStartup());
+        });
+      }
       return _buildPage(snapshot);
     },
   );

@@ -1,6 +1,5 @@
-import 'dart:typed_data';
-
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_app/models/article_draft.dart';
 import 'package:flutter_app/models/backup_data.dart';
 import 'package:flutter_app/models/backup_manager.dart';
@@ -93,6 +92,14 @@ void main() {
       ),
     );
     await tap('バックアップを読み込む', dialog: true);
+    expect(
+      find.textContaining('現在の記事とテンプレートはバックアップの内容で上書きされます。'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('ゴミ箱内の記事は、バックアップ復元時から30日間保持されます。'),
+      findsOneWidget,
+    );
     await tap('キャンセル');
     final afterCancel = await tester.runAsync(
       () => database.listDrafts(DraftStatus.active),
@@ -106,5 +113,36 @@ void main() {
       () => database.listDrafts(DraftStatus.active),
     );
     expect(afterRestore!.single.title, '復元した記事');
+  });
+  testWidgets('native iOS backup confirmation omits the grace policy', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final database = ArticleDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: BackupPage(
+          database: database,
+          pickBackup: () async => BackupManager().encode(
+            BackupData(
+              schemaVersion: 1,
+              exportedAt: DateTime.utc(2026),
+              drafts: [],
+              templates: [],
+            ),
+          ),
+          saveBackup: (_, _) async => false,
+        ),
+      ),
+    );
+    await tester.tap(find.text('バックアップを読み込む'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('現在の記事とテンプレートはバックアップの内容で上書きされます。'), findsOneWidget);
+    expect(find.textContaining('30日間保持されます。'), findsNothing);
+    await tester.tap(find.text('キャンセル'));
+    await tester.pumpAndSettle();
   });
 }

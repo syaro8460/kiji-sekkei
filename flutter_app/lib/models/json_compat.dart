@@ -5,7 +5,7 @@ final _uuidPattern = RegExp(
 );
 
 final _iso8601Pattern = RegExp(
-  r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$',
+  r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$',
 );
 
 String requireUuid(Object? value, String fieldName) {
@@ -16,8 +16,24 @@ String requireUuid(Object? value, String fieldName) {
 }
 
 DateTime parseIso8601Date(Object? value, String fieldName) {
-  if (value is String && _iso8601Pattern.hasMatch(value)) {
-    return DateTime.parse(value);
+  if (value is String) {
+    final match = _iso8601Pattern.firstMatch(value);
+    if (match != null) {
+      final year = int.parse(match[1]!);
+      final month = int.parse(match[2]!);
+      final day = int.parse(match[3]!);
+      if (month >= 1 &&
+          month <= 12 &&
+          day >= 1 &&
+          day <= DateTime.utc(year, month + 1, 0).day &&
+          int.parse(match[4]!) < 24 &&
+          int.parse(match[5]!) < 60 &&
+          int.parse(match[6]!) < 60 &&
+          int.parse(match[7] ?? '0') < 24 &&
+          int.parse(match[8] ?? '0') < 60) {
+        return DateTime.parse(value);
+      }
+    }
   }
   throw FormatException('$fieldName must be an ISO-8601 date.');
 }

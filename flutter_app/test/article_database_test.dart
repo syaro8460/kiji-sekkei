@@ -5,6 +5,7 @@ import 'package:flutter_app/models/article_draft.dart';
 import 'package:flutter_app/models/article_template.dart';
 import 'package:flutter_app/models/backup_data.dart';
 import 'package:flutter_app/models/backup_manager.dart';
+import 'package:flutter_app/models/trash_retention.dart';
 import 'package:flutter_app/storage/article_database.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -51,7 +52,13 @@ void main() {
   group('in-memory database', () {
     late ArticleDatabase database;
 
-    setUp(() => database = ArticleDatabase(NativeDatabase.memory()));
+    final restoreTime = DateTime.utc(2026, 12, 1);
+    setUp(
+      () => database = ArticleDatabase(
+        NativeDatabase.memory(),
+        trashClock: TrashClock(wallNow: () => restoreTime),
+      ),
+    );
     tearDown(() async => database.close());
 
     test(
@@ -74,7 +81,11 @@ void main() {
         expect(trashed.title, '編集中');
         expect(trashed.deletedAt, now.toUtc());
         expect(
-          await database.removeExpiredTrash(now: DateTime(2026, 12, 21, 12)),
+          (await database.removeExpiredTrash(
+            now: now
+                .add(TrashRetention.duration)
+                .subtract(const Duration(microseconds: 1)),
+          )).deletedCount,
           0,
         );
 
@@ -85,7 +96,9 @@ void main() {
 
         await database.moveToTrash(draftId, now: now);
         expect(
-          await database.removeExpiredTrash(now: DateTime(2026, 12, 21, 13)),
+          (await database.removeExpiredTrash(
+            now: now.add(TrashRetention.duration),
+          )).deletedCount,
           1,
         );
         expect(await database.listDrafts(DraftStatus.trashed), isEmpty);
@@ -137,7 +150,17 @@ void main() {
       await database.deletePermanently(draftId);
       await database.saveCustomTemplate(makeTemplate(secondTemplateId, '置換対象'));
       await database.restoreBackup(bytes);
-      expect(await database.exportBackup(now: now), orderedEquals(bytes));
+      final restored = BackupManager().decode(
+        await database.exportBackup(now: now),
+      );
+      expect(restored.drafts.single.toJson(), {
+        ...backup.drafts.single.toJson(),
+        'deletedAt': '2026-12-01T00:00:00Z',
+      });
+      expect(
+        restored.templates.single.toJson(),
+        backup.templates.single.toJson(),
+      );
     });
   });
 }

@@ -11,6 +11,7 @@ import '../models/article_template.dart';
 import '../models/backup_data.dart';
 import '../models/backup_manager.dart';
 import '../models/json_compat.dart';
+import '../models/trash_retention.dart';
 
 part 'article_database.g.dart';
 
@@ -49,9 +50,23 @@ class MigrationReceipts extends Table {
   Set<Column> get primaryKey => {id};
 }
 
+class TrashDeletionConfirmation {
+  TrashDeletionConfirmation._(this.draft);
+
+  final ArticleDraft draft;
+  Map<String, Object?>? _persisted;
+}
+
 @DriftDatabase(tables: [Drafts, CustomTemplates, MigrationReceipts])
 class ArticleDatabase extends _$ArticleDatabase {
-  ArticleDatabase(super.executor);
+  ArticleDatabase(super.executor, {TrashClock? trashClock})
+    : trashClock = trashClock ?? TrashClock();
+
+  final TrashClock trashClock;
+  Future<TrashCleanupResult>? _purgingTrash;
+  Future<TrashCleanupResult>? _followupPurge;
+  DateTime? _latestFollowupRequest;
+  final _trashConfirmations = <String, Set<TrashDeletionConfirmation>>{};
 
   ArticleDatabase.local()
     : this(
@@ -166,44 +181,65 @@ class ArticleDatabase extends _$ArticleDatabase {
   }
 
   Future<void> saveDraft(ArticleDraft draft) async {
+    _invalidateTrashConfirmations(requireUuid(draft.id, 'id'));
     await into(drafts).insertOnConflictUpdate(_draftRow(draft));
   }
 
   Future<List<ArticleDraft>> listDrafts(DraftStatus status) async {
-    final query = select(drafts)
-      ..where((row) => row.status.equals(status.name))
-      ..orderBy([
-        if (status == DraftStatus.trashed)
-          (row) => OrderingTerm.desc(row.deletedAt),
-        (row) => OrderingTerm.desc(row.updatedAt),
-        (row) => OrderingTerm.asc(row.id),
-      ]);
-    return (await query.get()).map(_draft).toList();
+    // SQLite's integer affinity can still hold corrupted non-integer values.
+    // Read those rows without attempting to decode their deletion timestamps.
+    final order = status == DraftStatus.trashed ? 'deleted_at DESC, ' : '';
+    final rows = await customSelect(
+      'SELECT id, title, article_type, questions, answers, tags, updated_at, '
+      'status, CASE WHEN $_validDeletedAt THEN deleted_at END AS deleted_at '
+      'FROM drafts WHERE status = ? ORDER BY ${order}updated_at DESC, id ASC',
+      variables: [Variable<String>(status.name)],
+      readsFrom: {drafts},
+    ).get();
+    return rows.map((row) => _draft(drafts.map(row.data))).toList();
+  }
+
+  static const _validDeletedAt =
+      "typeof(deleted_at) = 'integer' AND deleted_at BETWEEN "
+      "-${TrashRetention.maxDateMicros} AND ${TrashRetention.maxDateMicros}";
+
+  DateTime _checkedTrashTime({DateTime? now}) {
+    final wall = trashClock.now();
+    if (trashClock.isHeld) throw const TrashClockChanged();
+    return now ?? wall;
   }
 
   Future<void> moveToTrash(String id, {DateTime? now}) async {
-    final query = update(drafts)
-      ..where(
-        (row) =>
-            row.id.equals(requireUuid(id, 'id')) &
-            row.status.equals(DraftStatus.active.name),
+    final key = requireUuid(id, 'id');
+    final affected = await transaction(() async {
+      final deletedAt = _checkedTrashTime(now: now);
+      final query = update(drafts)
+        ..where(
+          (row) =>
+              row.id.equals(key) & row.status.equals(DraftStatus.active.name),
+        );
+      final changed = await query.write(
+        DraftsCompanion(
+          status: Value(DraftStatus.trashed.name),
+          deletedAt: Value(deletedAt.microsecondsSinceEpoch),
+        ),
       );
-    await query.write(
-      DraftsCompanion(
-        status: Value(DraftStatus.trashed.name),
-        deletedAt: Value((now ?? DateTime.now()).microsecondsSinceEpoch),
-      ),
-    );
+      _checkedTrashTime();
+      return changed;
+    });
+    if (affected != 0) _invalidateTrashConfirmations(key);
   }
 
-  Future<void> restoreDraft(String id, {DateTime? now}) async {
+  Future<int> restoreDraft(
+    String id, {
+    DateTime? now,
+    ArticleDraft? expected,
+  }) async {
+    final key = requireUuid(id, 'id');
+    _invalidateTrashConfirmations(key);
     final query = update(drafts)
-      ..where(
-        (row) =>
-            row.id.equals(requireUuid(id, 'id')) &
-            row.status.equals(DraftStatus.trashed.name),
-      );
-    await query.write(
+      ..where((row) => _trashTarget(row, key, expected));
+    return query.write(
       DraftsCompanion(
         status: Value(DraftStatus.active.name),
         deletedAt: const Value(null),
@@ -212,37 +248,163 @@ class ArticleDatabase extends _$ArticleDatabase {
     );
   }
 
-  Future<int> deletePermanently(String id) {
-    return (delete(drafts)..where(
-          (row) =>
-              row.id.equals(requireUuid(id, 'id')) &
-              row.status.equals(DraftStatus.trashed.name),
-        ))
-        .go();
+  TrashDeletionConfirmation beginTrashDeletion(ArticleDraft draft) {
+    final confirmation = TrashDeletionConfirmation._(draft);
+    final id = requireUuid(draft.id, 'id');
+    (_trashConfirmations[id] ??= {}).add(confirmation);
+    return confirmation;
+  }
+
+  void endTrashDeletion(TrashDeletionConfirmation confirmation) {
+    final id = requireUuid(confirmation.draft.id, 'id');
+    final confirmations = _trashConfirmations[id];
+    confirmations?.remove(confirmation);
+    if (confirmations?.isEmpty ?? false) _trashConfirmations.remove(id);
+  }
+
+  void _invalidateTrashConfirmations(String id) {
+    _trashConfirmations.remove(id);
+  }
+
+  Future<Map<String, Object?>?> _readTrashEntry(String id) async {
+    final row = await customSelect(
+      'SELECT *, CASE WHEN $_validDeletedAt THEN deleted_at END AS valid_deleted_at '
+      'FROM drafts WHERE id = ? AND status = ?',
+      variables: [
+        Variable<String>(id),
+        Variable<String>(DraftStatus.trashed.name),
+      ],
+      readsFrom: {drafts},
+    ).getSingleOrNull();
+    return row?.data;
+  }
+
+  Future<bool> prepareTrashDeletion(
+    TrashDeletionConfirmation confirmation,
+  ) async {
+    final draft = confirmation.draft;
+    final id = requireUuid(draft.id, 'id');
+    final stored = await _readTrashEntry(id);
+    if (stored == null ||
+        !(_trashConfirmations[id]?.contains(confirmation) ?? false) ||
+        !_matchesLegacyDraft(
+          drafts.map({...stored, 'deleted_at': stored['valid_deleted_at']}),
+          draft,
+        )) {
+      return false;
+    }
+    confirmation._persisted = stored;
+    return true;
+  }
+
+  Future<int> deleteConfirmedTrash(TrashDeletionConfirmation confirmation) {
+    return transaction(() async {
+      final id = requireUuid(confirmation.draft.id, 'id');
+      final expected = confirmation._persisted;
+      if (expected == null ||
+          !(_trashConfirmations[id]?.contains(confirmation) ?? false)) {
+        return 0;
+      }
+      final stored = await _readTrashEntry(id);
+      if (stored == null ||
+          !expected.entries.every((entry) {
+            final current = stored[entry.key];
+            final previous = entry.value;
+            return previous is List<int> && current is List<int>
+                ? listEquals(previous, current)
+                : previous.runtimeType == current.runtimeType &&
+                      previous == current;
+          }) ||
+          !(_trashConfirmations[id]?.contains(confirmation) ?? false)) {
+        return 0;
+      }
+      // SQLite cannot upgrade an invalidated read snapshot to a write.
+      return _deletePermanently(id, confirmation.draft);
+    });
+  }
+
+  Future<int> deletePermanently(String id) => _deletePermanently(id, null);
+
+  Future<int> _deletePermanently(String id, ArticleDraft? expected) {
+    final key = requireUuid(id, 'id');
+    return (delete(
+      drafts,
+    )..where((row) => _trashTarget(row, key, expected))).go();
+  }
+
+  Expression<bool> _trashTarget(Drafts row, String id, ArticleDraft? expected) {
+    final target =
+        row.id.equals(id) & row.status.equals(DraftStatus.trashed.name);
+    if (expected == null) return target;
+    final deletedAt = expected.deletedAt;
+    return target &
+        row.updatedAt.equals(expected.updatedAt.microsecondsSinceEpoch) &
+        (deletedAt == null
+            ? const CustomExpression<bool>('NOT ($_validDeletedAt)')
+            : row.deletedAt.equals(deletedAt.microsecondsSinceEpoch));
   }
 
   bool get autoRemovesExpiredTrash =>
       kIsWeb || defaultTargetPlatform != TargetPlatform.iOS;
 
-  Future<int> removeExpiredTrash({DateTime? now}) {
-    if (!autoRemovesExpiredTrash) return Future.value(0);
-    final local = (now ?? DateTime.now()).toLocal();
-    final cutoff = DateTime(
-      local.year,
-      local.month,
-      local.day - 30,
-      local.hour,
-      local.minute,
-      local.second,
-      local.millisecond,
-      local.microsecond,
-    );
-    return (delete(drafts)..where(
-          (row) =>
-              row.status.equals(DraftStatus.trashed.name) &
-              row.deletedAt.isSmallerThanValue(cutoff.microsecondsSinceEpoch),
-        ))
-        .go();
+  Future<TrashCleanupResult> removeExpiredTrash({
+    DateTime? now,
+    bool refreshIfNewer = false,
+  }) {
+    if (!autoRemovesExpiredTrash) {
+      return Future.value((
+        deletedCount: 0,
+        retention: TrashRetention(now ?? trashClock.now()),
+      ));
+    }
+    final wall = trashClock.now();
+    if (trashClock.isHeld) return Future.error(const TrashClockChanged());
+
+    final requestedAt = now ?? wall;
+    final followup = _followupPurge;
+    if (followup != null) {
+      final pending = _latestFollowupRequest;
+      if (refreshIfNewer && pending != null && requestedAt.isAfter(pending)) {
+        _latestFollowupRequest = requestedAt;
+      }
+      return followup;
+    }
+    final active = _purgingTrash;
+    if (active == null) {
+      return _purgingTrash = _deleteExpiredTrash(now: now).whenComplete(() {
+        _purgingTrash = null;
+      });
+    }
+
+    if (!refreshIfNewer) return active;
+    _latestFollowupRequest = requestedAt;
+    return _followupPurge = active
+        .then<TrashCleanupResult>((result) {
+          final latestRequest = _latestFollowupRequest!;
+          _latestFollowupRequest = null;
+          if (!latestRequest.isAfter(result.retention.now)) return result;
+          return _deleteExpiredTrash(now: now == null ? null : latestRequest);
+        })
+        .whenComplete(() {
+          _latestFollowupRequest = null;
+          _followupPurge = null;
+        });
+  }
+
+  Future<TrashCleanupResult> _deleteExpiredTrash({DateTime? now}) {
+    return transaction(() async {
+      final retention = TrashRetention(_checkedTrashTime(now: now));
+      final deletedCount =
+          await (delete(drafts)..where(
+                (row) =>
+                    row.status.equals(DraftStatus.trashed.name) &
+                    const CustomExpression<bool>('($_validDeletedAt)') &
+                    row.deletedAt.isSmallerOrEqualValue(retention.cutoffMicros),
+              ))
+              .go();
+      _checkedTrashTime();
+      return (deletedCount: deletedCount, retention: retention);
+    });
   }
 
   Future<List<ArticleTemplate>> listCustomTemplates() async {
@@ -306,18 +468,36 @@ class ArticleDatabase extends _$ArticleDatabase {
   }
 
   Future<void> restoreBackupData(BackupData backup) async {
-    final draftRows = backup.drafts.map(_draftRow).toList();
-    final templateRows = [
-      for (final (position, template) in backup.templates.indexed)
-        _templateRow(template, position),
-    ];
     await transaction(() async {
+      TrashRetention? retention;
+      if (autoRemovesExpiredTrash) {
+        final now = trashClock.now();
+        // Even future dates require a trustworthy clock to classify them.
+        if (backup.drafts.any(
+          (draft) =>
+              draft.status == DraftStatus.trashed && draft.deletedAt != null,
+        )) {
+          if (trashClock.isHeld) throw const TrashClockChanged();
+          retention = TrashRetention(now);
+        }
+      }
+      final draftRows = [
+        for (final draft in backup.drafts)
+          _draftRow(draft, retention: retention),
+      ];
+      final templateRows = [
+        for (final (position, template) in backup.templates.indexed)
+          _templateRow(template, position),
+      ];
+      _trashConfirmations.clear();
       await delete(drafts).go();
       await delete(customTemplates).go();
       await batch((batch) {
         batch.insertAll(drafts, draftRows);
         batch.insertAll(customTemplates, templateRows);
       });
+      if (retention != null) _checkedTrashTime();
+      _trashConfirmations.clear();
     });
   }
 
@@ -328,17 +508,25 @@ class ArticleDatabase extends _$ArticleDatabase {
   }
 }
 
-DraftsCompanion _draftRow(ArticleDraft draft) => DraftsCompanion.insert(
-  id: requireUuid(draft.id, 'id'),
-  title: draft.title,
-  articleType: draft.articleType,
-  questions: jsonEncode(draft.questions),
-  answers: jsonEncode(draft.answers),
-  tags: jsonEncode(draft.tags),
-  updatedAt: draft.updatedAt.microsecondsSinceEpoch,
-  status: draft.status.name,
-  deletedAt: Value(draft.deletedAt?.microsecondsSinceEpoch),
-);
+DraftsCompanion _draftRow(ArticleDraft draft, {TrashRetention? retention}) =>
+    DraftsCompanion.insert(
+      id: requireUuid(draft.id, 'id'),
+      title: draft.title,
+      articleType: draft.articleType,
+      questions: jsonEncode(draft.questions),
+      answers: jsonEncode(draft.answers),
+      tags: jsonEncode(draft.tags),
+      updatedAt: draft.updatedAt.microsecondsSinceEpoch,
+      status: draft.status.name,
+      deletedAt: Value(
+        (draft.status == DraftStatus.trashed &&
+                    retention != null &&
+                    retention.hasStarted(draft.deletedAt)
+                ? retention.now
+                : draft.deletedAt)
+            ?.microsecondsSinceEpoch,
+      ),
+    );
 
 ArticleDraft _draft(DraftRow row) => ArticleDraft(
   id: row.id,

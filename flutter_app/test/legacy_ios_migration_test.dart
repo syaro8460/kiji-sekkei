@@ -64,7 +64,10 @@ void main() {
     await migrateLegacyIosData(database);
     expect(await database.hasCompletedLegacyIosMigration(), isTrue);
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-    expect(await database.removeExpiredTrash(now: DateTime.utc(2026)), 0);
+    expect(
+      (await database.removeExpiredTrash(now: DateTime.utc(2026))).deletedCount,
+      0,
+    );
     final draft = (await database.listDrafts(DraftStatus.trashed)).single;
     expect(draft.id, firstId);
     expect(draft.updatedAt.microsecondsSinceEpoch, updatedAt);
