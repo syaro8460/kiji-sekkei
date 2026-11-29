@@ -76,10 +76,29 @@ class _TrashInterceptor extends QueryInterceptor {
 
 void main() {
   late ArticleDatabase database;
+  ArticleDatabase? closingDatabase;
+  Future<void>? databaseClose;
+  Directory? temporaryDirectory;
+
+  Future<void> closeDatabase() {
+    if (!identical(closingDatabase, database)) {
+      closingDatabase = database;
+      databaseClose = database.close();
+    }
+    return databaseClose!;
+  }
+
   setUp(() {
     database = databaseFor(NativeDatabase.memory());
+    closingDatabase = null;
+    databaseClose = null;
+    temporaryDirectory = null;
   });
-  tearDown(() => database.close());
+  tearDown(() async {
+    // Test-local callbacks close secondary connections before this runs.
+    await closeDatabase();
+    await temporaryDirectory?.delete(recursive: true);
+  });
 
   test('only deletes eligible trash, preserving invalid timestamps and related data', () async {
     final expired = article(1, cutoff);
@@ -220,7 +239,7 @@ void main() {
   test('clock hold prevents automatic deletion while manual actions remain available', () async {
     var wall = now;
     final protected = article(1, cutoff.add(const Duration(hours: 1)));
-    await database.close();
+    await closeDatabase();
     database = ArticleDatabase(
       NativeDatabase.memory(),
       trashClock: TrashClock(wallNow: () => wall, elapsed: () => Duration.zero),
@@ -238,14 +257,14 @@ void main() {
 
   test('backup grace survives reopening and preserves other fields', () async {
     final directory = await Directory.systemTemp.createTemp('trash-backup-');
-    addTearDown(() => directory.delete(recursive: true));
+    temporaryDirectory = directory;
     final file = File('${directory.path}/articles.sqlite');
     final old = article(1, cutoff.subtract(const Duration(days: 2)));
     final recent = article(2, cutoff.add(const Duration(days: 2)));
     final active = article(3, cutoff, status: DraftStatus.active);
     final missing = article(4, null);
     final future = article(5, now.add(const Duration(days: 1)));
-    await database.close();
+    await closeDatabase();
     final writer = databaseFor(NativeDatabase(file));
     try {
       await writer.restoreBackup(
@@ -352,9 +371,9 @@ void main() {
     test(
       'clock shift of $shift days protects persisted dates and existing data',
       () async {
-        await database.close();
+        await closeDatabase();
         final directory = await Directory.systemTemp.createTemp('trash-clock-');
-        addTearDown(() => directory.delete(recursive: true));
+        temporaryDirectory = directory;
         final file = File('${directory.path}/local.sqlite');
         var wall = now;
         database = ArticleDatabase(
@@ -400,7 +419,7 @@ void main() {
           BackupManager().decode(await database.exportBackup()).drafts,
           hasLength(2),
         );
-        await database.close();
+        await closeDatabase();
 
         database = databaseFor(NativeDatabase(file));
         expect((await database.removeExpiredTrash()).deletedCount, 0);
@@ -423,7 +442,7 @@ void main() {
   }
 
   test('held clock allows undated trash and active articles, and allows all iOS restores', () async {
-    await database.close();
+    await closeDatabase();
     var wall = now;
     database = ArticleDatabase(
       NativeDatabase.memory(),
@@ -465,7 +484,7 @@ void main() {
 
   for (final detectHold in [false, true]) {
     test('cleanup samples after a real DB wait (hold: $detectHold)', () async {
-      await database.close();
+      await closeDatabase();
       var wall = now;
       database = ArticleDatabase(
         NativeDatabase.memory(),
@@ -526,7 +545,7 @@ void main() {
   test(
     'backup rolls back if the clock changes after replacement writes',
     () async {
-      await database.close();
+      await closeDatabase();
       var wall = now;
       final interceptor = _TrashInterceptor()
         ..afterBatch = () async {
@@ -565,7 +584,7 @@ void main() {
   test(
     'newly detected hold rolls back executed SQL and cancels its followup',
     () async {
-      await database.close();
+      await closeDatabase();
       var wall = now;
       final reached = Completer<void>();
       final release = Completer<void>();
@@ -605,7 +624,7 @@ void main() {
   test(
     'one followup uses the latest actual time and later callers share it',
     () async {
-      await database.close();
+      await closeDatabase();
       var wall = now;
       final reached = [Completer<void>(), Completer<void>()];
       final release = [Completer<void>(), Completer<void>()];
@@ -660,11 +679,11 @@ void main() {
   );
 
   test('another connection cannot delete replaced contents with stale confirmation', () async {
-    await database.close();
+    await closeDatabase();
     final directory = await Directory.systemTemp.createTemp(
       'trash-connections-',
     );
-    addTearDown(() => directory.delete(recursive: true));
+    temporaryDirectory = directory;
     final file = File('${directory.path}/local.sqlite');
     database = databaseFor(NativeDatabase(file));
     final other = databaseFor(NativeDatabase(file));
@@ -712,11 +731,11 @@ void main() {
     );
   });
   test('correcting a 45-day slow startup blocks JSON restore and protects reopened data', () async {
-    await database.close();
+    await closeDatabase();
     final directory = await Directory.systemTemp.createTemp(
       'trash-corrected-clock-',
     );
-    addTearDown(() => directory.delete(recursive: true));
+    temporaryDirectory = directory;
     final file = File('${directory.path}/local.sqlite');
     var wall = now.subtract(const Duration(days: 45));
     database = ArticleDatabase(
@@ -750,7 +769,7 @@ void main() {
       (await database.listCustomTemplates()).single.toJson(),
       template.toJson(),
     );
-    await database.close();
+    await closeDatabase();
     database = databaseFor(NativeDatabase(file));
     expect((await database.removeExpiredTrash()).deletedCount, 0);
     expect(
@@ -767,7 +786,7 @@ void main() {
     test(
       'held clock rejects every dated trash category (direction $offset)',
       () async {
-        await database.close();
+        await closeDatabase();
         var wall = now;
         database = ArticleDatabase(
           NativeDatabase.memory(),
@@ -808,7 +827,7 @@ void main() {
   test(
     'backup checks the clock after waiting for a real DB transaction',
     () async {
-      await database.close();
+      await closeDatabase();
       var wall = now;
       database = ArticleDatabase(
         NativeDatabase.memory(),
@@ -846,7 +865,7 @@ void main() {
   test(
     'future-only trash backup rolls back if the clock changes after writing',
     () async {
-      await database.close();
+      await closeDatabase();
       var wall = now;
       final interceptor = _TrashInterceptor()
         ..afterBatch = () async {
@@ -885,9 +904,9 @@ void main() {
   );
 
   test('WAL writer cannot replace a row between manual confirmation comparison and DELETE', () async {
-    await database.close();
+    await closeDatabase();
     final directory = await Directory.systemTemp.createTemp('trash-wal-');
-    addTearDown(() => directory.delete(recursive: true));
+    temporaryDirectory = directory;
     final file = File('${directory.path}/local.sqlite');
     final interceptor = _TrashInterceptor();
     database = ArticleDatabase(NativeDatabase(file).interceptWith(interceptor));
