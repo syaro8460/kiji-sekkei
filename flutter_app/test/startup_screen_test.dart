@@ -14,6 +14,8 @@ import 'package:flutter_app/storage/article_database.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
 
 const _migrationChannel = MethodChannel('kijisekkei/legacy_ios_migration');
 
@@ -51,16 +53,23 @@ class _StartupDatabase extends ArticleDatabase {
   Future<bool> hasCompletedLegacyIosMigration() async => migrated;
 
   @override
-  Future<void> importLegacyIosData(
+  Future<bool> importLegacyIosData(
     List<ArticleDraft> sourceDrafts,
     List<ArticleTemplate> sourceTemplates,
   ) async {
     migrated = true;
+    return true;
   }
 }
 
 void main() {
-  setUp(() => SharedPreferences.setMockInitialValues({}));
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    final previous = SharedPreferencesAsyncPlatform.instance;
+    SharedPreferencesAsyncPlatform.instance =
+        InMemorySharedPreferencesAsync.empty();
+    addTearDown(() => SharedPreferencesAsyncPlatform.instance = previous);
+  });
 
   for (final brightness in Brightness.values) {
     testWidgets('shows the startup design in $brightness', (tester) async {
@@ -246,7 +255,13 @@ void main() {
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(_migrationChannel, (call) async {
       reads++;
-      return {'applicable': true, 'version': 1, 'drafts': [], 'templates': []};
+      return {
+        'applicable': true,
+        'version': 1,
+        'outcome': 'empty',
+        'drafts': [],
+        'templates': [],
+      };
     });
     addTearDown(
       () => messenger.setMockMethodCallHandler(_migrationChannel, null),
@@ -266,70 +281,83 @@ void main() {
   });
 
   for (final retry in [false, true]) {
-    testWidgets(
-      'shows migration progress and handles failure (retry: $retry)',
-      (tester) async {
-        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-        addTearDown(() => debugDefaultTargetPlatformOverride = null);
-        final database = _StartupDatabase();
-        addTearDown(database.close);
+    testWidgets('blocks normal use after migration failure (retry: $retry)', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final database = _StartupDatabase();
+      addTearDown(database.close);
 
-        final migration = Completer<Map<String, Object?>>();
-        final secondAttempt = Completer<Map<String, Object?>>();
-        final messenger = tester.binding.defaultBinaryMessenger;
-        var attempts = 0;
-        messenger.setMockMethodCallHandler(_migrationChannel, (call) {
-          expect(call.method, 'read');
-          attempts++;
-          return attempts == 1 ? migration.future : secondAttempt.future;
-        });
-        addTearDown(
-          () => messenger.setMockMethodCallHandler(_migrationChannel, null),
-        );
+      final migration = Completer<Map<String, Object?>>();
+      final secondAttempt = Completer<Map<String, Object?>>();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var attempts = 0;
+      messenger.setMockMethodCallHandler(_migrationChannel, (call) {
+        expect(call.method, 'read');
+        attempts++;
+        return attempts == 1 ? migration.future : secondAttempt.future;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(_migrationChannel, null),
+      );
 
+      await tester.pumpWidget(MyApp(database: database));
+      expect(find.byType(StartupScreen), findsOneWidget);
+      expect(find.bySemanticsLabel('旧版のデータを移行しています'), findsOneWidget);
+
+      expect(
+        tester
+            .widget<CircularProgressIndicator>(
+              find.byType(CircularProgressIndicator),
+            )
+            .color,
+        const Color(0xFF103D20),
+      );
+      tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+      addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+      await tester.pump();
+      expect(attempts, 1);
+      expect(database.cleanupCalls, 0);
+
+      migration.completeError(PlatformException(code: 'test_failure'));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(StartupScreen), findsNothing);
+      expect(find.text('再試行'), findsOneWidget);
+      expect(find.text('現在のデータで開く'), findsNothing);
+      expect(find.text('データを引き継げませんでした'), findsOneWidget);
+      expect(find.text('現在のデータを確認する'), findsOneWidget);
+      expect(find.text('エラーの詳細を確認する'), findsOneWidget);
+      expect(find.byTooltip('メニュー'), findsNothing);
+      expect(find.text('まだ記事がありません'), findsNothing);
+      expect(database.cleanupCalls, 0);
+
+      if (!retry) {
+        await tester.pumpWidget(const SizedBox.shrink());
         await tester.pumpWidget(MyApp(database: database));
-        expect(find.byType(StartupScreen), findsOneWidget);
-        expect(find.bySemanticsLabel('旧版のデータを移行しています'), findsOneWidget);
-
-        expect(
-          tester
-              .widget<CircularProgressIndicator>(
-                find.byType(CircularProgressIndicator),
-              )
-              .color,
-          const Color(0xFF103D20),
-        );
-        tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
-        addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
-        await tester.pump();
-        expect(attempts, 1);
-        expect(database.cleanupCalls, 0);
-
-        migration.completeError(PlatformException(code: 'test_failure'));
-        await tester.pump(const Duration(milliseconds: 500));
-        expect(find.byType(StartupScreen), findsNothing);
-        expect(find.text('再試行'), findsOneWidget);
-        expect(find.text('現在のデータで開く'), findsOneWidget);
-        expect(database.cleanupCalls, 0);
-
-        await tester.tap(find.text(retry ? '再試行' : '現在のデータで開く'));
-        await tester.pump();
-        expect(find.byType(StartupScreen), findsOneWidget);
-        if (retry) {
-          expect(attempts, 2);
-          expect(find.bySemanticsLabel('旧版のデータを移行しています'), findsOneWidget);
-          secondAttempt.complete({'applicable': false});
-          await tester.pump();
-        } else {
-          expect(attempts, 1);
-        }
-        expect(find.byType(CircularProgressIndicator), findsNothing);
-        database.draftLoad.complete([]);
-        await tester.pump();
-        expect(database.cleanupCalls, 0);
-        expect(find.byType(StartupScreen), findsNothing);
-        expect(find.text('まだ記事がありません'), findsOneWidget);
-      },
-    );
+      } else {
+        await tester.tap(find.text('再試行'));
+      }
+      await tester.pump();
+      expect(attempts, 2);
+      expect(find.byType(StartupScreen), findsOneWidget);
+      expect(find.bySemanticsLabel('旧版のデータを移行しています'), findsOneWidget);
+      expect(database.migrated, isFalse);
+      secondAttempt.complete({
+        'applicable': true,
+        'version': 1,
+        'outcome': 'empty',
+        'drafts': [],
+        'templates': [],
+      });
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(database.migrated, isTrue);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      database.draftLoad.complete([]);
+      await tester.pump();
+      expect(database.cleanupCalls, 0);
+      expect(find.byType(StartupScreen), findsNothing);
+      expect(find.text('まだ記事がありません'), findsOneWidget);
+    });
   }
 }

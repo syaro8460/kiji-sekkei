@@ -6,6 +6,8 @@ import '../storage/appearance_preferences.dart';
 import '../storage/article_database.dart';
 import 'backup_page.dart';
 import 'content_page_frame.dart';
+import 'legacy_ios_rescue_page.dart';
+import '../storage/legacy_ios_rescue_pending.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
@@ -13,9 +15,13 @@ class SettingsPage extends StatefulWidget {
     required this.database,
     required this.appearance,
     required this.onAppearanceChanged,
+    this.rescueAccess,
+    this.onRescueClosed,
   });
 
   final ArticleDatabase database;
+  final LegacyMigrationAccess? rescueAccess;
+  final VoidCallback? onRescueClosed;
   final ValueListenable<AppearanceMode> appearance;
   final Future<void> Function(AppearanceMode) onAppearanceChanged;
 
@@ -26,6 +32,7 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   String _version = '-';
   bool _selectingAppearance = false;
+  bool _openingRescue = false;
 
   @override
   void initState() {
@@ -87,9 +94,34 @@ class _SettingsPageState extends State<SettingsPage> {
     if (mounted && restored == true) Navigator.pop(context, true);
   }
 
+  Future<void> _openRescue() async {
+    final access = widget.rescueAccess;
+    if (_openingRescue ||
+        !supportsLegacyIosRescue ||
+        access == null ||
+        !access.permitsNormalWrites) {
+      return;
+    }
+    setState(() => _openingRescue = true);
+    try {
+      await Navigator.of(context).push<LegacyIosRescueExit>(
+        MaterialPageRoute(
+          builder: (_) => LegacyIosRescuePage(
+            database: widget.database,
+            access: access,
+            initialMigration: false,
+          ),
+        ),
+      );
+      if (mounted) widget.onRescueClosed?.call();
+    } finally {
+      if (mounted) setState(() => _openingRescue = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) => PopScope(
-    canPop: !_selectingAppearance,
+    canPop: !_selectingAppearance && !_openingRescue,
     child: ContentPageFrame(
       title: '設定',
       body: ListView(
@@ -111,6 +143,16 @@ class _SettingsPageState extends State<SettingsPage> {
               trailing: const Icon(Icons.chevron_right),
               onTap: _selectingAppearance ? null : _openBackup,
             ),
+            if (supportsLegacyIosRescue && widget.rescueAccess != null) ...[
+              const Divider(height: 1),
+              ListTile(
+                title: const Text('以前のデータを取り込む'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: _selectingAppearance || _openingRescue
+                    ? null
+                    : _openRescue,
+              ),
+            ],
           ]),
           _section('アプリ', [
             ListTile(title: const Text('バージョン'), trailing: Text(_version)),

@@ -1,17 +1,14 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:math' show min;
-import 'dart:typed_data';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart'
     show PointerDeviceKind, PointerScrollEvent;
-import 'package:flutter/foundation.dart'
-    show TargetPlatform, ValueListenable, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/foundation.dart' show ValueListenable, kIsWeb;
 import 'package:material_ui/material_ui.dart';
 
-import 'export/markdown_exporter.dart';
+import 'export/article_files.dart';
 import 'models/article_draft.dart';
+import 'models/article_list_query.dart';
+import 'models/backup_data.dart';
 import 'models/trash_retention.dart';
 import 'models/article_template.dart';
 import 'models/json_compat.dart';
@@ -19,6 +16,9 @@ import 'screens/content_page_frame.dart';
 import 'screens/article_preview_page.dart';
 import 'screens/article_questions_page.dart';
 import 'screens/new_article_page.dart';
+import 'screens/migration_error_page.dart';
+import 'screens/legacy_ios_rescue_page.dart';
+import 'screens/migration_read_only_page.dart';
 import 'screens/settings_page.dart';
 import 'screens/startup_screen.dart';
 import 'screens/template_page.dart';
@@ -27,6 +27,8 @@ import 'storage/app_preferences.dart';
 import 'storage/appearance_preferences.dart';
 import 'storage/article_database.dart';
 import 'storage/legacy_ios_migration.dart';
+import 'storage/legacy_ios_rescue_pending.dart';
+import 'storage/rescue_history.dart';
 
 Future<void> main() async {
   final binding = WidgetsFlutterBinding.ensureInitialized();
@@ -71,6 +73,8 @@ class MyApp extends StatefulWidget {
   State<MyApp> createState() => _MyAppState();
 }
 
+enum _AppMode { migrating, held, readOnly, normal }
+
 class _MyAppState extends State<MyApp> {
   static const _seed = Color(0xFF365C51);
   static final _lightTheme = ThemeData(colorSchemeSeed: _seed);
@@ -87,14 +91,29 @@ class _MyAppState extends State<MyApp> {
   late final ArticleDatabase _database =
       widget.database ?? ArticleDatabase.local();
 
-  late Future<void> _legacyMigration = migrateLegacyIosData(_database);
-  bool _continueWithLocalData = false;
+  _AppMode _mode = _AppMode.normal;
+  LegacyMigrationAccess? _migrationAccess;
+  MigrationDiagnostic? _diagnostic;
+  BackupData? _readOnlyData;
+  bool _checkingData = false;
+  bool _openingRescue = false;
+  LegacyIosRescueRecovery? _startupRescue;
+  bool _rescueAvailable = false;
+  final _pendingRescue = LegacyIosRescuePending();
+  bool _dataUnavailable = false;
   bool _minimumStartupElapsed = false;
   Timer? _startupTimer;
 
   @override
   void initState() {
     super.initState();
+    if (supportsLegacyIosRescue) {
+      final access = _database.holdNormalWritesForLegacyMigration();
+      _migrationAccess = access;
+      _preferences.setWritePermission(() => access.permitsNormalWrites);
+      _mode = _AppMode.migrating;
+      unawaited(_migrate(access));
+    }
     final firstFrameRasterized = widget.firstFrameRasterized;
     if (firstFrameRasterized != null) {
       unawaited(firstFrameRasterized.then((_) => _startStartupTimer()));
@@ -122,58 +141,195 @@ class _MyAppState extends State<MyApp> {
     appearance: _appearance,
     onAppearanceChanged: _saveAppearance,
     minimumStartupElapsed: _minimumStartupElapsed,
+    rescueAccess: _rescueAvailable ? _migrationAccess : null,
   );
 
-  Widget _home() {
-    if (kIsWeb ||
-        defaultTargetPlatform != TargetPlatform.iOS ||
-        _continueWithLocalData) {
-      return _articleList();
-    }
-    return FutureBuilder<void>(
-      future: _legacyMigration,
-      builder: (context, snapshot) {
-        if (snapshot.connectionState != ConnectionState.done) {
-          return const StartupScreen(showMigrationProgress: true);
+  Future<void> _migrate(LegacyMigrationAccess access) async {
+    try {
+      var recovery = await _pendingRescue.recover(_database, access);
+      if (!mounted) return;
+      LegacyIosMigrationOutcome? outcome;
+      if (recovery.status == LegacyIosRescueRecoveryStatus.ready) {
+        outcome = await access.runMigration(
+          () => migrateLegacyIosData(_database),
+        );
+        if (!mounted) return;
+        if (outcome == LegacyIosMigrationOutcome.completedByRescue) {
+          // Another connection can commit an initial rescue while automatic
+          // migration is waiting for its native snapshot or database write.
+          recovery = await _pendingRescue.recover(_database, access);
+          if (!mounted) return;
         }
-        if (snapshot.hasError) {
-          if (!_minimumStartupElapsed) return const StartupScreen();
-          return Scaffold(
-            body: SafeArea(
-              child: Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Text('旧版のデータ移行を保留しました。既存データは保持されています。'),
-                      TextButton(
-                        onPressed: () => setState(() {
-                          _legacyMigration = migrateLegacyIosData(_database);
-                        }),
-                        child: const Text('再試行'),
-                      ),
-                      TextButton(
-                        onPressed: () => setState(() {
-                          _continueWithLocalData = true;
-                        }),
-                        child: const Text('現在のデータで開く'),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
+      }
+      if (recovery.status != LegacyIosRescueRecoveryStatus.ready) {
+        // A prior receipt authorizes established ordinary use. After an
+        // initial rescue wins the race, keep the gate held if its state is
+        // unconfirmed or its result still needs acknowledgement.
+        if (recovery.hasReceipt == true &&
+            !recovery.initialResultNeedsAcknowledgement &&
+            !(outcome == LegacyIosMigrationOutcome.completedByRescue &&
+                recovery.status == LegacyIosRescueRecoveryStatus.blocked)) {
+          access.allowNormalWrites();
+        }
+        setState(() {
+          _rescueAvailable = access.permitsNormalWrites;
+          _startupRescue = recovery;
+          _diagnostic ??= MigrationDiagnostic.fromError(
+            const LegacyIosMigrationFailure(
+              LegacyIosMigrationStage.database,
+              'legacy_rescue_pending',
             ),
           );
-        }
-        return _articleList();
-      },
-    );
+          _mode = _rescueAvailable ? _AppMode.normal : _AppMode.held;
+        });
+        return;
+      }
+      final hasReceipt = outcome == LegacyIosMigrationOutcome.completedByRescue
+          ? recovery.hasReceipt == true
+          : outcome == LegacyIosMigrationOutcome.notApplicable ||
+                await _database.hasCompletedLegacyIosMigration();
+      if (!hasReceipt) {
+        throw const LegacyIosMigrationFailure(
+          LegacyIosMigrationStage.database,
+          'legacy_receipt_unconfirmed',
+        );
+      }
+      if (!mounted) return;
+      access.allowNormalWrites();
+      setState(() {
+        _rescueAvailable =
+            outcome != LegacyIosMigrationOutcome.notApplicable &&
+            access.permitsNormalWrites;
+        _mode = _AppMode.normal;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _diagnostic = MigrationDiagnostic.fromError(error);
+        _mode = _AppMode.held;
+      });
+    }
   }
+
+  Future<void> _openRescue(BuildContext routeContext) async {
+    final access = _migrationAccess;
+    final initial = _mode == _AppMode.held;
+    if (_openingRescue ||
+        _checkingData ||
+        access == null ||
+        (!initial && _mode != _AppMode.normal)) {
+      return;
+    }
+    final recovery = _startupRescue;
+    setState(() {
+      _openingRescue = true;
+      _startupRescue = null;
+    });
+    var initialVerified = false;
+    try {
+      final exit = await Navigator.of(routeContext).push<LegacyIosRescueExit>(
+        MaterialPageRoute(
+          builder: (_) => LegacyIosRescuePage(
+            database: _database,
+            access: access,
+            initialMigration: initial,
+            initialRecovery: recovery,
+            verifyInitialCompletion: (runId) async {
+              try {
+                final progress = await _database.readRescueProgress();
+                initialVerified =
+                    mounted &&
+                    _mode == _AppMode.held &&
+                    progress.state == RescueStartupState.completed &&
+                    progress.initial?.id == runId;
+              } catch (_) {
+                initialVerified = false;
+              }
+              return initialVerified;
+            },
+          ),
+        ),
+      );
+      if (!mounted ||
+          !initialVerified ||
+          exit != LegacyIosRescueExit.initialMigrationCompleted) {
+        return;
+      }
+      access.allowNormalWrites();
+      if (!access.permitsNormalWrites) return;
+      setState(() {
+        _rescueAvailable = true;
+        _mode = _AppMode.normal;
+      });
+    } finally {
+      if (mounted) setState(() => _openingRescue = false);
+    }
+  }
+
+  void _retryMigration() {
+    if ((_mode != _AppMode.held && _mode != _AppMode.readOnly) ||
+        (_checkingData || _openingRescue)) {
+      return;
+    }
+    setState(() {
+      _readOnlyData = null;
+      _dataUnavailable = false;
+      _mode = _AppMode.migrating;
+    });
+    unawaited(_migrate(_migrationAccess!));
+  }
+
+  Future<void> _openReadOnly() async {
+    if (_mode != _AppMode.held ||
+        _checkingData ||
+        _openingRescue ||
+        _dataUnavailable) {
+      return;
+    }
+    setState(() => _checkingData = true);
+    try {
+      // Any existing startup schema upgrade finishes before the viewer mounts.
+      // The viewer receives data and cannot open a database connection.
+      final data = await _database.readBackupData();
+      if (!mounted) return;
+      setState(() {
+        _readOnlyData = data;
+        _mode = _AppMode.readOnly;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _dataUnavailable = true);
+    } finally {
+      if (mounted) setState(() => _checkingData = false);
+    }
+  }
+
+  Widget _home(BuildContext routeContext) => switch (_mode) {
+    _AppMode.migrating => const StartupScreen(showMigrationProgress: true),
+    _AppMode.held when !_minimumStartupElapsed => const StartupScreen(),
+    _AppMode.held => MigrationErrorPage(
+      diagnostic: _diagnostic!,
+      onRetry: _checkingData || _openingRescue ? null : _retryMigration,
+      onRescue: _checkingData || _openingRescue
+          ? null
+          : () => _openRescue(routeContext),
+      onReadOnly: _checkingData || _openingRescue || _dataUnavailable
+          ? null
+          : _openReadOnly,
+      checkingData: _checkingData,
+      dataUnavailable: _dataUnavailable,
+    ),
+    _AppMode.readOnly => MigrationReadOnlyPage(
+      data: _readOnlyData!,
+      diagnostic: _diagnostic!,
+      onRetry: _retryMigration,
+    ),
+    _AppMode.normal => _articleList(),
+  };
 
   @override
   void dispose() {
     _startupTimer?.cancel();
+    _migrationAccess?.revoke();
     _appearance.dispose();
     if (widget.database == null) unawaited(_database.close());
     super.dispose();
@@ -182,8 +338,9 @@ class _MyAppState extends State<MyApp> {
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<AppearanceMode>(
     valueListenable: _appearance,
-    child: _home(),
-    builder: (context, appearance, home) => MaterialApp(
+    builder: (context, appearance, _) => MaterialApp(
+      // Dispose all pages and dialogs from the previous mode.
+      key: ValueKey(_mode),
       title:
           kIsWeb &&
               const {'127.0.0.1', 'localhost'}.contains(Uri.base.host) &&
@@ -200,20 +357,22 @@ class _MyAppState extends State<MyApp> {
         AppearanceMode.light => ThemeMode.light,
         AppearanceMode.dark => ThemeMode.dark,
       },
-      home: home,
+      home: Builder(
+        builder: (routeContext) {
+          if (_startupRescue != null &&
+              _minimumStartupElapsed &&
+              !_openingRescue) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (routeContext.mounted && _startupRescue != null) {
+                unawaited(_openRescue(routeContext));
+              }
+            });
+          }
+          return _home(routeContext);
+        },
+      ),
     ),
   );
-}
-
-enum _DraftSortOrder {
-  updatedNewest('更新日（新しい順）'),
-  updatedOldest('更新日（古い順）'),
-  titleAscending('タイトル（昇順）'),
-  titleDescending('タイトル（降順）');
-
-  const _DraftSortOrder(this.label);
-
-  final String label;
 }
 
 enum _ArticleListMenu { templates, trash, settings }
@@ -225,10 +384,12 @@ class _ArticleList extends StatefulWidget {
     required this.preferences,
     required this.appearance,
     required this.onAppearanceChanged,
+    this.rescueAccess,
   });
 
   final ArticleDatabase database;
   final bool minimumStartupElapsed;
+  final LegacyMigrationAccess? rescueAccess;
   final AppPreferences preferences;
   final ValueListenable<AppearanceMode> appearance;
   final Future<void> Function(AppearanceMode) onAppearanceChanged;
@@ -243,7 +404,7 @@ class _ArticleListState extends State<_ArticleList> {
   bool _startupTrashRequested = false;
 
   final _search = TextEditingController();
-  _DraftSortOrder _sortOrder = _DraftSortOrder.updatedNewest;
+  DraftSortOrder _sortOrder = DraftSortOrder.updatedNewest;
   bool _loadingSortOrder = true;
   bool _writingSortOrder = false;
   bool _duplicating = false;
@@ -259,7 +420,7 @@ class _ArticleListState extends State<_ArticleList> {
       final saved = await widget.preferences.load(
         AppPreferences.draftSortOrderKey,
       );
-      final order = _DraftSortOrder.values
+      final order = DraftSortOrder.values
           .where((order) => order.name == saved)
           .firstOrNull;
       if (mounted && order != null) {
@@ -272,7 +433,7 @@ class _ArticleListState extends State<_ArticleList> {
     }
   }
 
-  Future<void> _selectSortOrder(_DraftSortOrder order) async {
+  Future<void> _selectSortOrder(DraftSortOrder order) async {
     if (_loadingSortOrder || _writingSortOrder || order == _sortOrder) return;
     setState(() => _writingSortOrder = true);
     try {
@@ -291,22 +452,6 @@ class _ArticleListState extends State<_ArticleList> {
     }
   }
 
-  List<ArticleDraft> _sortedDrafts(List<ArticleDraft> drafts) {
-    return List<ArticleDraft>.of(drafts)..sort((a, b) {
-      final comparison = switch (_sortOrder) {
-        _DraftSortOrder.updatedNewest => b.updatedAt.compareTo(a.updatedAt),
-        _DraftSortOrder.updatedOldest => a.updatedAt.compareTo(b.updatedAt),
-        _DraftSortOrder.titleAscending => a.title.toLowerCase().compareTo(
-          b.title.toLowerCase(),
-        ),
-        _DraftSortOrder.titleDescending => b.title.toLowerCase().compareTo(
-          a.title.toLowerCase(),
-        ),
-      };
-      return comparison != 0 ? comparison : a.id.compareTo(b.id);
-    });
-  }
-
   @override
   void dispose() {
     _search.dispose();
@@ -319,62 +464,6 @@ class _ArticleListState extends State<_ArticleList> {
       selection: TextSelection.collapsed(offset: value.length),
     );
     setState(() {});
-  }
-
-  String _normalizeSearch(String text) {
-    return String.fromCharCodes(
-      text.runes.map((character) {
-        if (character >= 0xff01 && character <= 0xff5e) {
-          return character - 0xfee0; // Full-width ASCII.
-        }
-        if (character >= 0x3041 && character <= 0x3096) {
-          return character + 0x60; // Hiragana to katakana.
-        }
-        return character == 0x3000 ? 0x20 : character;
-      }),
-    ).toLowerCase();
-  }
-
-  bool _containsSearchKeyword(String field, String keyword) {
-    if (field.contains(keyword)) return true;
-
-    final characters = keyword.runes.toList();
-    if (characters.length < 3) return false;
-
-    final allowedDistance = characters.length ~/ 3;
-    final distances = List.generate(characters.length + 1, (index) => index);
-    for (final targetCharacter in field.runes) {
-      var diagonal = distances[0];
-      for (var index = 1; index < distances.length; index++) {
-        final previous = distances[index];
-        final insertion = distances[index - 1] + 1;
-        final deletion = previous + 1;
-        final substitution =
-            diagonal + (targetCharacter == characters[index - 1] ? 0 : 1);
-        distances[index] = min(min(insertion, deletion), substitution);
-        diagonal = previous;
-      }
-      if (distances.last <= allowedDistance) return true;
-    }
-    return false;
-  }
-
-  List<ArticleDraft> _filterDrafts(List<ArticleDraft> drafts) {
-    final query = _normalizeSearch(_search.text).trim();
-    if (query.isEmpty) return drafts;
-    final keywords = query.split(RegExp(r'\s+'));
-    return drafts.where((draft) {
-      final fields = [
-        draft.title,
-        draft.articleType,
-        ...draft.questions,
-        ...draft.answers.values,
-        ...draft.tags,
-      ].map(_normalizeSearch).toList();
-      return keywords.every(
-        (word) => fields.any((field) => _containsSearchKeyword(field, word)),
-      );
-    }).toList();
   }
 
   Future<List<ArticleDraft>> _loadDrafts() =>
@@ -401,6 +490,10 @@ class _ArticleListState extends State<_ArticleList> {
           database: widget.database,
           appearance: widget.appearance,
           onAppearanceChanged: widget.onAppearanceChanged,
+          rescueAccess: widget.rescueAccess,
+          onRescueClosed: () {
+            if (mounted) _reload();
+          },
         ),
       ),
     );
@@ -510,18 +603,6 @@ class _ArticleListState extends State<_ArticleList> {
     return templateIcon(iconName);
   }
 
-  String _formatUpdatedAt(DateTime updatedAt) {
-    final local = updatedAt.toLocal();
-    final date =
-        '${local.year.toString().padLeft(4, '0')}/'
-        '${local.month.toString().padLeft(2, '0')}/'
-        '${local.day.toString().padLeft(2, '0')}';
-    final time =
-        '${local.hour.toString().padLeft(2, '0')}:'
-        '${local.minute.toString().padLeft(2, '0')}';
-    return '$date $time';
-  }
-
   Widget _buildDraftList(List<ArticleDraft> drafts, {required bool wide}) {
     return ListView.separated(
       padding: EdgeInsets.only(bottom: wide ? 28 : 88),
@@ -607,7 +688,7 @@ class _ArticleListState extends State<_ArticleList> {
                         ),
                       ),
                       Text(
-                        _formatUpdatedAt(draft.updatedAt),
+                        formatArticleUpdatedAt(draft.updatedAt),
                         maxLines: 1,
                         softWrap: false,
                         textAlign: TextAlign.end,
@@ -677,7 +758,10 @@ class _ArticleListState extends State<_ArticleList> {
         ),
       );
     }
-    final drafts = _sortedDrafts(_filterDrafts(snapshot.requireData));
+    final drafts = sortArticleDrafts(
+      filterArticleDrafts(snapshot.requireData, _search.text),
+      _sortOrder,
+    );
     final searching = _search.text.trim().isNotEmpty;
     return Column(
       children: [
@@ -688,13 +772,13 @@ class _ArticleListState extends State<_ArticleList> {
               Expanded(
                 child: Text('${searching ? '検索結果' : '記事数'}：${drafts.length}件'),
               ),
-              PopupMenuButton<_DraftSortOrder>(
+              PopupMenuButton<DraftSortOrder>(
                 tooltip: '並べ替え',
                 icon: const Icon(Icons.sort),
                 enabled: !_loadingSortOrder && !_writingSortOrder,
                 onSelected: _selectSortOrder,
                 itemBuilder: (_) => [
-                  for (final order in _DraftSortOrder.values)
+                  for (final order in DraftSortOrder.values)
                     CheckedPopupMenuItem(
                       value: order,
                       checked: _sortOrder == order,
@@ -1196,27 +1280,7 @@ class _ArticleEditorState extends State<_ArticleEditor> {
     setState(() => _exporting = true);
 
     try {
-      final draft = _currentDraft();
-      final safeTitle = draft.title.replaceAll(
-        RegExp(r'[<>:"/\\|?*\x00-\x1F]'),
-        '_',
-      );
-      final shortTitle = String.fromCharCodes(safeTitle.trim().runes.take(40));
-      final filename = shortTitle.isEmpty ? 'kiji.md' : 'kiji-$shortTitle.md';
-      final saved = await _saveMarkdown(
-        filename,
-        utf8.encode(exportMarkdown(draft)),
-      );
-      if (!mounted || !saved) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(kIsWeb ? '記事ファイルのダウンロードを開始しました。' : '記事を書き出しました。'),
-        ),
-      );
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('記事を書き出せませんでした。')));
+      await exportMarkdownFile(context, _currentDraft());
     } finally {
       if (mounted) setState(() => _exporting = false);
     }
@@ -1440,16 +1504,6 @@ class _ArticleEditorState extends State<_ArticleEditor> {
       ),
     );
   }
-}
-
-Future<bool> _saveMarkdown(String filename, Uint8List bytes) async {
-  final saved = await FilePicker.saveFile(
-    fileName: filename,
-    mimeType: 'text/markdown',
-    bytes: bytes,
-  );
-  // The web picker starts a download and returns no file URI.
-  return kIsWeb || saved != null;
 }
 
 class _ArticleTemplateSelection extends StatelessWidget {

@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 
+import '../export/article_files.dart';
 import '../models/backup_manager.dart';
 import '../models/trash_retention.dart';
 import '../storage/article_database.dart';
@@ -14,7 +15,7 @@ class BackupPage extends StatefulWidget {
     super.key,
     required this.database,
     this.pickBackup = _pickBackup,
-    this.saveBackup = _saveBackup,
+    this.saveBackup = saveJsonBackup,
   });
 
   final ArticleDatabase database;
@@ -174,14 +175,4 @@ Future<Uint8List?> _pickBackup() async {
     allowedExtensions: ['json'],
   );
   return file?.readAsBytes();
-}
-
-Future<bool> _saveBackup(String filename, Uint8List bytes) async {
-  final saved = await FilePicker.saveFile(
-    fileName: filename,
-    mimeType: 'application/json',
-    bytes: bytes,
-  );
-  // The web picker starts a download and returns no file URI.
-  return kIsWeb || saved != null;
 }

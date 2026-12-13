@@ -1,8 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:drift/drift.dart';
 import 'package:drift_flutter/drift_flutter.dart';
+// Use Drift's SQLite error type to distinguish lock failures.
+// ignore: depend_on_referenced_packages
+import 'package:sqlite3/common.dart' show SqliteException;
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb, listEquals, mapEquals;
 
@@ -13,7 +17,14 @@ import '../models/backup_manager.dart';
 import '../models/json_compat.dart';
 import '../models/trash_retention.dart';
 
+import 'legacy_ios_rescue.dart';
+import 'legacy_ios_rescue_assessment.dart';
+import 'rescue_history.dart';
+
 part 'article_database.g.dart';
+part 'rescue_history_storage.dart';
+part 'rescue_attempt_storage.dart';
+part 'legacy_ios_rescue_execution.dart';
 
 @DataClassName('DraftRow')
 class Drafts extends Table {
@@ -50,6 +61,92 @@ class MigrationReceipts extends Table {
   Set<Column> get primaryKey => {id};
 }
 
+@DataClassName('RescueRunRow')
+@TableIndex.sql(
+  "CREATE UNIQUE INDEX rescue_initial_run ON rescue_runs (kind) WHERE kind = 'initial'",
+)
+class RescueRuns extends Table {
+  TextColumn get id => text()();
+  TextColumn get kind => textEnum<RescueRunKind>()();
+  TextColumn get completion => textEnum<RescueCompletion>()();
+  BoolColumn get hadCorruption => boolean()();
+  IntColumn get recordedAtMicros => integer()();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+@DataClassName('RescueEntryRow')
+@TableIndex.sql(
+  "CREATE UNIQUE INDEX rescue_adopted_source ON rescue_entries "
+  "(data_kind, source, original_id, fingerprint_version, digest) WHERE disposition <> 'excluded'",
+)
+@TableIndex.sql(
+  "CREATE INDEX rescue_origin ON rescue_entries "
+  "(data_kind, original_id, fingerprint_version, digest)",
+)
+@TableIndex.sql(
+  'CREATE INDEX rescue_target ON rescue_entries (data_kind, target_id)',
+)
+class RescueEntries extends Table {
+  TextColumn get runId => text().references(RescueRuns, #id)();
+  TextColumn get dataKind => textEnum<RescueDataKind>()();
+  TextColumn get source => textEnum<RescueSource>()();
+  TextColumn get originalId => text()();
+  IntColumn get fingerprintVersion => integer()();
+  TextColumn get digest => text()();
+  TextColumn get disposition => textEnum<RescueDisposition>()();
+  TextColumn get targetId => text().nullable()();
+
+  @override
+  Set<Column> get primaryKey => {runId, dataKind, source, originalId};
+
+  @override
+  List<String> get customConstraints => [
+    "CHECK ((disposition = 'excluded') = (target_id IS NULL))",
+    "CHECK (fingerprint_version > 0 AND length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*')",
+  ];
+}
+
+@DataClassName('RescueAttemptRow')
+@TableIndex.sql(
+  "CREATE UNIQUE INDEX rescue_attempt_outstanding ON rescue_attempts ((1)) "
+  "WHERE state = 'pending' OR "
+  "(state = 'committed' AND acknowledged_at_micros IS NULL)",
+)
+class RescueAttempts extends Table {
+  TextColumn get id => text()();
+  TextColumn get state => textEnum<RescueAttemptState>()();
+  TextColumn get committedRunId => text().nullable().unique()();
+  IntColumn get registeredAtMicros => integer()();
+  IntColumn get stateChangedAtMicros => integer()();
+  IntColumn get acknowledgedAtMicros => integer().nullable()();
+
+  @override
+  Set<Column> get primaryKey => {id};
+
+  @override
+  List<String> get customConstraints => [
+    "CHECK (length(id) = 36 AND substr(id,9,1) = '-' AND substr(id,14,1) = '-' "
+        "AND substr(id,19,1) = '-' AND substr(id,24,1) = '-' "
+        "AND length(\"replace\"(id,'-','')) = 32 "
+        "AND \"replace\"(id,'-','') NOT GLOB '*[^0-9a-f]*')",
+    "CHECK (state IN ('pending','committed','invalidated'))",
+    "CHECK ((state = 'committed' AND committed_run_id IS NOT NULL "
+        "AND committed_run_id = id) OR "
+        "(state IN ('pending','invalidated') AND committed_run_id IS NULL))",
+    "CHECK (acknowledged_at_micros IS NULL OR state = 'committed')",
+    "FOREIGN KEY (committed_run_id) REFERENCES rescue_runs(id) "
+        "DEFERRABLE INITIALLY DEFERRED",
+  ];
+}
+
+class LegacyIosImportFailure extends FormatException {
+  const LegacyIosImportFailure(this.code) : super(code);
+
+  final String code;
+}
+
 class TrashDeletionConfirmation {
   TrashDeletionConfirmation._(this.draft);
 
@@ -57,10 +154,196 @@ class TrashDeletionConfirmation {
   Map<String, Object?>? _persisted;
 }
 
-@DriftDatabase(tables: [Drafts, CustomTemplates, MigrationReceipts])
+/// The startup coordinator owns this capability. A stale coordinator cannot
+/// unlock a database after a new startup has taken ownership.
+class LegacyMigrationAccess {
+  LegacyMigrationAccess._(this._gate);
+  final _DatabaseWriteGate _gate;
+
+  bool get permitsNormalWrites => identical(_gate.owner, this) && !_gate.locked;
+
+  Future<T> runMigration<T>(Future<T> Function() operation) async {
+    if (!identical(_gate.owner, this) || !_gate.locked) {
+      throw StateError('Migration access is unavailable.');
+    }
+    return _runExclusiveMigration(operation);
+  }
+
+  Future<T> _runExclusiveMigration<T>(Future<T> Function() operation) async {
+    if (_gate.migrationAttempt != null) {
+      throw StateError('Migration is already in progress.');
+    }
+    final attempt = Object();
+    _gate.migrationAttempt = attempt;
+    try {
+      return await runZoned(
+        operation,
+        zoneValues: {_gate.migrationScope: attempt},
+      );
+    } finally {
+      if (identical(_gate.migrationAttempt, attempt)) {
+        _gate.migrationAttempt = null;
+      }
+    }
+  }
+
+  void allowNormalWrites() {
+    if (identical(_gate.owner, this) && _gate.migrationAttempt == null) {
+      _gate.locked = false;
+    }
+  }
+
+  void revoke() {
+    if (!identical(_gate.owner, this)) return;
+    _gate.locked = true;
+    _gate.owner = null;
+    _gate.migrationAttempt = null;
+    _gate.generation++;
+  }
+}
+
+class _DatabaseWriteGate extends QueryInterceptor {
+  final readScope = Object();
+  final migrationScope = Object();
+  final schemaScope = Object();
+  LegacyMigrationAccess? owner;
+  Object? migrationAttempt;
+  bool locked = false;
+  int generation = 0;
+  final _transactions = Expando<int>();
+  final _written = Expando<bool>();
+
+  bool get _canMigrate =>
+      migrationAttempt != null &&
+      identical(Zone.current[migrationScope], migrationAttempt);
+
+  @override
+  TransactionExecutor beginTransaction(QueryExecutor parent) {
+    final transaction = parent.beginTransaction();
+    _transactions[transaction] = generation;
+    return transaction;
+  }
+
+  @override
+  Future<void> commitTransaction(TransactionExecutor transaction) async {
+    if (_written[transaction] == true) _checkStatement(transaction);
+    await transaction.send();
+  }
+
+  void checkNormalWrite() {
+    if (locked) throw StateError('Normal database writes are unavailable.');
+  }
+
+  void _checkStatement(QueryExecutor executor) {
+    final started = _transactions[executor];
+    if (started != null && started != generation) {
+      throw StateError('Database access changed during the transaction.');
+    }
+    if (!_canMigrate && Zone.current[schemaScope] != true) checkNormalWrite();
+    if (started != null) _written[executor] = true;
+  }
+
+  @override
+  Future<int> runInsert(
+    QueryExecutor executor,
+    String sql,
+    List<Object?> args,
+  ) async {
+    _checkStatement(executor);
+    return executor.runInsert(sql, args);
+  }
+
+  @override
+  Future<int> runUpdate(
+    QueryExecutor executor,
+    String sql,
+    List<Object?> args,
+  ) async {
+    _checkStatement(executor);
+    return executor.runUpdate(sql, args);
+  }
+
+  @override
+  Future<int> runDelete(
+    QueryExecutor executor,
+    String sql,
+    List<Object?> args,
+  ) async {
+    _checkStatement(executor);
+    return executor.runDelete(sql, args);
+  }
+
+  @override
+  Future<void> runCustom(
+    QueryExecutor executor,
+    String sql,
+    List<Object?> args,
+  ) async {
+    _checkStatement(executor);
+    await executor.runCustom(sql, args);
+  }
+
+  @override
+  Future<void> runBatched(
+    QueryExecutor executor,
+    BatchedStatements statements,
+  ) async {
+    _checkStatement(executor);
+    await executor.runBatched(statements);
+  }
+
+  @override
+  Future<List<Map<String, Object?>>> runSelect(
+    QueryExecutor executor,
+    String sql,
+    List<Object?> args,
+  ) async {
+    // A raw 'select' can also execute mutating SQL such as DELETE RETURNING.
+    if (Zone.current[readScope] != true) _checkStatement(executor);
+    return executor.runSelect(sql, args);
+  }
+}
+
+@DriftDatabase(
+  tables: [
+    Drafts,
+    CustomTemplates,
+    MigrationReceipts,
+    RescueRuns,
+    RescueEntries,
+    RescueAttempts,
+  ],
+)
 class ArticleDatabase extends _$ArticleDatabase {
-  ArticleDatabase(super.executor, {TrashClock? trashClock})
-    : trashClock = trashClock ?? TrashClock();
+  ArticleDatabase(QueryExecutor executor, {TrashClock? trashClock})
+    : this._(executor, _DatabaseWriteGate(), trashClock);
+
+  ArticleDatabase._(QueryExecutor executor, this._writeGate, TrashClock? clock)
+    : trashClock = clock ?? TrashClock(),
+      super(executor.interceptWith(_writeGate));
+
+  final _DatabaseWriteGate _writeGate;
+  final _transactionScope = Object();
+
+  @override
+  Future<T> transaction<T>(
+    Future<T> Function() action, {
+    bool requireNew = false,
+  }) => super.transaction(
+    () => runZoned(action, zoneValues: {_transactionScope: true}),
+    requireNew: requireNew,
+  );
+
+  LegacyMigrationAccess holdNormalWritesForLegacyMigration() {
+    _writeGate.locked = true;
+    _writeGate.migrationAttempt = null;
+    _writeGate.generation++;
+    _trashConfirmations.clear();
+    return _writeGate.owner = LegacyMigrationAccess._(_writeGate);
+  }
+
+  Future<T> _read<T>(Future<T> Function() read) =>
+      runZoned(read, zoneValues: {_writeGate.readScope: true});
 
   final TrashClock trashClock;
   Future<TrashCleanupResult>? _purgingTrash;
@@ -89,29 +372,80 @@ class ArticleDatabase extends _$ArticleDatabase {
       );
 
   @override
-  int get schemaVersion => 2;
+  int get schemaVersion => 4;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
-    onUpgrade: (migrator, from, to) async {
-      if (from < 2) await migrator.createTable(migrationReceipts);
-    },
+    onCreate: (migrator) => runZoned(
+      () => transaction(() async {
+        await migrator.createAll();
+        await _installRescueAttemptTriggers();
+        await customStatement('PRAGMA user_version = $schemaVersion');
+      }),
+      zoneValues: {_writeGate.schemaScope: true},
+    ),
+    onUpgrade: (migrator, from, to) => runZoned(
+      () => transaction(() async {
+        if (from > to) {
+          throw UnsupportedError('Database downgrade is unsupported.');
+        }
+        if (from < 2) await migrator.createTable(migrationReceipts);
+        if (from < 3) {
+          await migrator.createTable(rescueRuns);
+          await migrator.createTable(rescueEntries);
+          for (final index in [
+            rescueInitialRun,
+            rescueAdoptedSource,
+            rescueOrigin,
+            rescueTarget,
+          ]) {
+            await migrator.createIndex(index);
+          }
+        }
+        if (from < 4) {
+          await migrator.createTable(rescueAttempts);
+          await migrator.createIndex(rescueAttemptOutstanding);
+          await _installRescueAttemptTriggers();
+        }
+        // Keep the version and DDL atomic, including abrupt termination after
+        // commit but before Drift finishes opening the connection.
+        await customStatement('PRAGMA user_version = $to');
+      }),
+      zoneValues: {_writeGate.schemaScope: true},
+    ),
+    beforeOpen: (_) => runZoned(
+      () => customStatement('PRAGMA foreign_keys = ON'),
+      zoneValues: {_writeGate.schemaScope: true},
+    ),
   );
 
   static const _legacyIosReceipt = 'swiftui-ios-1.0';
 
-  Future<bool> hasCompletedLegacyIosMigration() async =>
-      await (select(
-        migrationReceipts,
-      )..where((row) => row.id.equals(_legacyIosReceipt))).getSingleOrNull() !=
-      null;
+  Future<bool> hasCompletedLegacyIosMigration() => _read(
+    () async =>
+        await (select(migrationReceipts)
+              ..where((row) => row.id.equals(_legacyIosReceipt)))
+            .getSingleOrNull() !=
+        null,
+  );
 
-  Future<void> importLegacyIosData(
+  Future<bool> importLegacyIosData(
     List<ArticleDraft> sourceDrafts,
     List<ArticleTemplate> sourceTemplates,
-  ) {
+  ) async {
+    if (!_writeGate._canMigrate) _writeGate.checkNormalWrite();
     return transaction(() async {
-      if (await hasCompletedLegacyIosMigration()) return;
+      switch (await _legacyIosMigrationDbState()) {
+        case LegacyIosMigrationDbState.autoCommitted:
+        case LegacyIosMigrationDbState.rescueCommitted:
+          return false;
+        case LegacyIosMigrationDbState.rescuePending:
+          throw const LegacyIosImportFailure('legacy_rescue_pending');
+        case LegacyIosMigrationDbState.inconsistent:
+          throw const LegacyIosImportFailure('legacy_rescue_state_unknown');
+        case LegacyIosMigrationDbState.ready:
+          break;
+      }
 
       final expectedDrafts = {
         for (final draft in sourceDrafts) requireUuid(draft.id, 'id'): draft,
@@ -122,25 +456,42 @@ class ArticleDatabase extends _$ArticleDatabase {
       };
       if (expectedDrafts.length != sourceDrafts.length ||
           expectedTemplates.length != sourceTemplates.length) {
-        throw const FormatException('Duplicate IDs in legacy data.');
+        throw const LegacyIosImportFailure('legacy_duplicate_ids');
+      }
+
+      // Validate all rows before the first insert.
+      final draftRows = expectedDrafts.map(
+        (id, draft) => MapEntry(id, _draftRow(draft)),
+      );
+      for (final template in expectedTemplates.values) {
+        _templateRow(template, 0);
       }
 
       final localDrafts = {
-        for (final row in await select(drafts).get()) row.id: row,
+        for (final row in await select(drafts).get())
+          if (expectedDrafts.containsKey(row.id.toLowerCase())) row.id: row,
       };
+      if (localDrafts.keys.any((id) => id != id.toLowerCase())) {
+        throw const LegacyIosImportFailure('legacy_article_conflict');
+      }
       for (final entry in expectedDrafts.entries) {
         final existing = localDrafts[entry.key];
         if (existing == null) {
-          await into(drafts).insert(_draftRow(entry.value));
+          await into(drafts).insert(draftRows[entry.key]!);
         } else if (!_matchesLegacyDraft(existing, entry.value)) {
-          throw const FormatException(
-            'Legacy article conflicts with local data.',
-          );
+          throw const LegacyIosImportFailure('legacy_article_conflict');
         }
       }
 
       final ordered = await _orderedTemplates();
       final localTemplates = {for (final row in ordered) row.id: row};
+      if (localTemplates.keys.any(
+        (id) =>
+            id != id.toLowerCase() &&
+            expectedTemplates.containsKey(id.toLowerCase()),
+      )) {
+        throw const LegacyIosImportFailure('legacy_template_conflict');
+      }
       var nextPosition = ordered.isEmpty ? 0 : ordered.last.position + 1;
       for (final entry in expectedTemplates.entries) {
         final expected = _templateRow(entry.value, nextPosition);
@@ -149,9 +500,7 @@ class ArticleDatabase extends _$ArticleDatabase {
           await into(customTemplates).insert(expected);
           nextPosition++;
         } else if (!_matchesLegacyTemplate(existing, entry.value)) {
-          throw const FormatException(
-            'Legacy template conflicts with local data.',
-          );
+          throw const LegacyIosImportFailure('legacy_template_conflict');
         }
       }
 
@@ -165,27 +514,35 @@ class ArticleDatabase extends _$ArticleDatabase {
             final row = verifiedDrafts[entry.key];
             return row != null && _matchesLegacyDraft(row, entry.value);
           }) ||
-          !listEquals(
-            verifiedTemplates.map((row) => row.id).toList(),
-            expectedTemplates.keys.toList(),
-          ) ||
           !verifiedTemplates.every(
             (row) => _matchesLegacyTemplate(row, expectedTemplates[row.id]!),
           )) {
-        throw const FormatException('Legacy migration verification failed.');
+        throw const LegacyIosImportFailure('legacy_verification_failed');
+      }
+      if (!listEquals(
+        verifiedTemplates.map((row) => row.id).toList(),
+        expectedTemplates.keys.toList(),
+      )) {
+        throw const LegacyIosImportFailure('legacy_template_order_conflict');
       }
 
-      await into(migrationReceipts)
-          .insert(const MigrationReceipt(id: _legacyIosReceipt));
+      try {
+        await into(migrationReceipts)
+            .insert(const MigrationReceipt(id: _legacyIosReceipt));
+      } catch (_) {
+        throw const LegacyIosImportFailure('legacy_receipt_write_failed');
+      }
+      return true;
     });
   }
 
   Future<void> saveDraft(ArticleDraft draft) async {
+    _writeGate.checkNormalWrite();
     _invalidateTrashConfirmations(requireUuid(draft.id, 'id'));
     await into(drafts).insertOnConflictUpdate(_draftRow(draft));
   }
 
-  Future<List<ArticleDraft>> listDrafts(DraftStatus status) async {
+  Future<List<ArticleDraft>> listDrafts(DraftStatus status) => _read(() async {
     // SQLite's integer affinity can still hold corrupted non-integer values.
     // Read those rows without attempting to decode their deletion timestamps.
     final order = status == DraftStatus.trashed ? 'deleted_at DESC, ' : '';
@@ -197,7 +554,7 @@ class ArticleDatabase extends _$ArticleDatabase {
       readsFrom: {drafts},
     ).get();
     return rows.map((row) => _draft(drafts.map(row.data))).toList();
-  }
+  });
 
   static const _validDeletedAt =
       "typeof(deleted_at) = 'integer' AND deleted_at BETWEEN "
@@ -210,6 +567,7 @@ class ArticleDatabase extends _$ArticleDatabase {
   }
 
   Future<void> moveToTrash(String id, {DateTime? now}) async {
+    _writeGate.checkNormalWrite();
     final key = requireUuid(id, 'id');
     final affected = await transaction(() async {
       final deletedAt = _checkedTrashTime(now: now);
@@ -249,6 +607,7 @@ class ArticleDatabase extends _$ArticleDatabase {
   }
 
   TrashDeletionConfirmation beginTrashDeletion(ArticleDraft draft) {
+    _writeGate.checkNormalWrite();
     final confirmation = TrashDeletionConfirmation._(draft);
     final id = requireUuid(draft.id, 'id');
     (_trashConfirmations[id] ??= {}).add(confirmation);
@@ -297,7 +656,10 @@ class ArticleDatabase extends _$ArticleDatabase {
     return true;
   }
 
-  Future<int> deleteConfirmedTrash(TrashDeletionConfirmation confirmation) {
+  Future<int> deleteConfirmedTrash(
+    TrashDeletionConfirmation confirmation,
+  ) async {
+    _writeGate.checkNormalWrite();
     return transaction(() async {
       final id = requireUuid(confirmation.draft.id, 'id');
       final expected = confirmation._persisted;
@@ -325,7 +687,8 @@ class ArticleDatabase extends _$ArticleDatabase {
 
   Future<int> deletePermanently(String id) => _deletePermanently(id, null);
 
-  Future<int> _deletePermanently(String id, ArticleDraft? expected) {
+  Future<int> _deletePermanently(String id, ArticleDraft? expected) async {
+    _writeGate.checkNormalWrite();
     final key = requireUuid(id, 'id');
     return (delete(
       drafts,
@@ -351,7 +714,7 @@ class ArticleDatabase extends _$ArticleDatabase {
     DateTime? now,
     bool refreshIfNewer = false,
   }) {
-    if (!autoRemovesExpiredTrash) {
+    if (_writeGate.locked || !autoRemovesExpiredTrash) {
       return Future.value((
         deletedCount: 0,
         retention: TrashRetention(now ?? trashClock.now()),
@@ -391,7 +754,8 @@ class ArticleDatabase extends _$ArticleDatabase {
         });
   }
 
-  Future<TrashCleanupResult> _deleteExpiredTrash({DateTime? now}) {
+  Future<TrashCleanupResult> _deleteExpiredTrash({DateTime? now}) async {
+    _writeGate.checkNormalWrite();
     return transaction(() async {
       final retention = TrashRetention(_checkedTrashTime(now: now));
       final deletedCount =
@@ -407,11 +771,11 @@ class ArticleDatabase extends _$ArticleDatabase {
     });
   }
 
-  Future<List<ArticleTemplate>> listCustomTemplates() async {
-    return (await _orderedTemplates()).map(_template).toList();
-  }
+  Future<List<ArticleTemplate>> listCustomTemplates() =>
+      _read(() async => (await _orderedTemplates()).map(_template).toList());
 
-  Future<void> saveCustomTemplate(ArticleTemplate template) {
+  Future<void> saveCustomTemplate(ArticleTemplate template) async {
+    _writeGate.checkNormalWrite();
     return transaction(() async {
       final id = requireUuid(template.id, 'id');
       final rows = await _orderedTemplates();
@@ -423,13 +787,15 @@ class ArticleDatabase extends _$ArticleDatabase {
     });
   }
 
-  Future<int> deleteCustomTemplate(String id) {
+  Future<int> deleteCustomTemplate(String id) async {
+    _writeGate.checkNormalWrite();
     return (delete(
       customTemplates,
     )..where((row) => row.id.equals(requireUuid(id, 'id')))).go();
   }
 
-  Future<void> reorderCustomTemplates(List<String> ids) {
+  Future<void> reorderCustomTemplates(List<String> ids) async {
+    _writeGate.checkNormalWrite();
     final order = ids.map((id) => requireUuid(id, 'id')).toList();
     return transaction(() async {
       final existingIds = (await _orderedTemplates())
@@ -447,27 +813,30 @@ class ArticleDatabase extends _$ArticleDatabase {
     });
   }
 
-  Future<List<int>> exportBackup({DateTime? now}) {
-    return transaction(() async {
+  Future<List<int>> exportBackup({DateTime? now}) async =>
+      BackupManager().encode(await readBackupData(now: now));
+
+  Future<BackupData> readBackupData({DateTime? now}) => _read(
+    () => transaction(() async {
       final rows = await (select(
         drafts,
       )..orderBy([(row) => OrderingTerm.asc(row.id)])).get();
-      return BackupManager().encode(
-        BackupData(
-          schemaVersion: BackupManager.supportedSchemaVersion,
-          exportedAt: now ?? DateTime.now(),
-          drafts: rows.map(_draft).toList(),
-          templates: await listCustomTemplates(),
-        ),
+      return BackupData(
+        schemaVersion: BackupManager.supportedSchemaVersion,
+        exportedAt: now ?? DateTime.now(),
+        drafts: rows.map(_draft).toList(),
+        templates: await listCustomTemplates(),
       );
-    });
-  }
+    }),
+  );
 
   Future<void> restoreBackup(List<int> bytes) async {
+    _writeGate.checkNormalWrite();
     await restoreBackupData(BackupManager().decode(bytes));
   }
 
   Future<void> restoreBackupData(BackupData backup) async {
+    _writeGate.checkNormalWrite();
     await transaction(() async {
       TrashRetention? retention;
       if (autoRemovesExpiredTrash) {
@@ -533,8 +902,7 @@ ArticleDraft _draft(DraftRow row) => ArticleDraft(
   title: row.title,
   articleType: row.articleType,
   questions: _decodeList(row.questions),
-  answers: (jsonDecode(row.answers) as Map<String, dynamic>)
-      .cast<String, String>(),
+  answers: Map<String, String>.from(jsonDecode(row.answers) as Map),
   tags: _decodeList(row.tags),
   updatedAt: DateTime.fromMicrosecondsSinceEpoch(row.updatedAt, isUtc: true),
   status: DraftStatus.values.byName(row.status),
@@ -568,7 +936,7 @@ ArticleTemplate _template(TemplateRow row) => ArticleTemplate(
 );
 
 List<String> _decodeList(String value) =>
-    (jsonDecode(value) as List<dynamic>).cast<String>();
+    List<String>.from(jsonDecode(value) as List);
 
 bool _matchesLegacyDraft(DraftRow row, ArticleDraft source) {
   final draft = _draft(row);

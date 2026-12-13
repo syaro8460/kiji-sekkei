@@ -12,12 +12,28 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    let diagnostics = FlutterMethodChannel(
+      name: "kijisekkei/migration_diagnostics",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    diagnostics.setMethodCallHandler { call, result in
+      guard call.method == "versions" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      Task { @MainActor in
+        result([
+          "app": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
+          "os": UIDevice.current.systemVersion,
+        ])
+      }
+    }
     let channel = FlutterMethodChannel(
       name: "kijisekkei/legacy_ios_migration",
       binaryMessenger: engineBridge.applicationRegistrar.messenger()
     )
     channel.setMethodCallHandler { call, result in
-      guard call.method == "read" else {
+      guard call.method == "read" || call.method == "readRescueCandidates" else {
         result(FlutterMethodNotImplemented)
         return
       }
@@ -27,14 +43,18 @@ import UIKit
       }
 
       Task { @MainActor in
-        guard UIApplication.shared.isProtectedDataAvailable else {
-          result(FlutterError(code: "protected_data_unavailable", message: nil, details: nil))
+        if call.method == "readRescueCandidates" {
+          result(LegacyIosMigration.readRescueCandidates(
+            protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable
+          ))
           return
         }
         do {
-          result(try LegacyIosMigration.read())
-        } catch LegacyIosMigration.ReadError.ambiguousSource {
-          result(FlutterError(code: "legacy_source_ambiguous", message: nil, details: nil))
+          result(try LegacyIosMigration.read(
+            protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable
+          ))
+        } catch let error as LegacyIosMigration.ReadError {
+          result(FlutterError(code: error.rawValue, message: nil, details: nil))
         } catch {
           result(FlutterError(code: "legacy_read_failed", message: nil, details: nil))
         }
